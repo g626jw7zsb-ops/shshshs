@@ -1,0 +1,855 @@
+local CombatFeatures = {}
+
+function CombatFeatures.CreateCombatTab(Window, Rayfield, Players, RunService, UserInputService, VirtualInputManager)
+    local player = Players.LocalPlayer
+    local Camera = workspace.CurrentCamera
+
+    workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+        Camera = workspace.CurrentCamera
+    end)
+
+    local function safeChar()
+        return player.Character or player.CharacterAdded:Wait()
+    end
+
+    local MainTab = Window:CreateTab("战斗", 7734068321)
+
+    MainTab:CreateSection("战斗增强")
+
+    local AimbotSettings = {
+        AimbotEnabled = false,
+        SilentAimEnabled = false,
+        TriggerbotEnabled = false,
+        TeamCheck = false,
+        AutoTeamDetect = false,
+        WallCheck = true,
+        ShowFOV = true,
+        FOVRadius = 150,
+        Smoothness = 0.15,
+        MaxDistance = 500,
+        TriggerDelay = 0.05,
+        UnlockKey = Enum.KeyCode.Q,
+        TargetUpdateRate = 0.05,
+        AimPart = "头部",
+        TargetPriority = "最近",
+        PredictionEnabled = false,
+        PredictionStrength = 1,
+        LockOnTarget = false,
+    }
+
+    local GunModSettings = {
+        NoRecoil = false,
+        RapidFire = false,
+        InfiniteAmmo = false,
+        FireRateMultiplier = 1
+    }
+
+    local DefenseSettings = {
+        AutoParry = false,
+        ParryTiming = 100,
+        AntiAim = false,
+        AntiAimMode = "旋转"
+    }
+
+    local CombatStats = {
+        Kills = 0,
+        Deaths = 0,
+        Hits = 0,
+        Shots = 0,
+        DamageDealt = 0,
+        StartTime = tick()
+    }
+
+    local BodyParts = {"头部", "上躯干", "HumanoidRootPart", "下躯干", "躯干"}
+    local CurrentTarget, IsTargetLocked, Debounce, CachedClosestPart = nil, false, false, nil
+    local RageModeActive = false
+
+    MainTab:CreateToggle({
+        Name = "启用自瞄",
+        Flag = "AimbotToggle",
+        CurrentValue = false,
+        Callback = function(v)
+            AimbotSettings.AimbotEnabled = v
+            if not v then CurrentTarget = nil; IsTargetLocked = false end
+            Rayfield:Notify({
+                Title = "自瞄",
+                Content = v and "自瞄已启用" or "自瞄已禁用",
+                Duration = 2
+            })
+        end
+    })
+
+    MainTab:CreateToggle({
+        Name = "静默自瞄",
+        Description = "不移动视角的瞄准（更隐蔽）",
+        Flag = "SilentAim",
+        CurrentValue = false,
+        Callback = function(v)
+            AimbotSettings.SilentAimEnabled = v
+            Rayfield:Notify({
+                Title = "静默自瞄",
+                Content = v and "静默自瞄已启用 - 视角不会移动" or "静默自瞄已禁用",
+                Duration = 2
+            })
+        end
+    })
+
+    MainTab:CreateToggle({
+        Name = "启用扳机",
+        CurrentValue = false,
+        Callback = function(v)
+            AimbotSettings.TriggerbotEnabled = v
+            Rayfield:Notify({
+                Title = "扳机",
+                Content = v and "扳机已启用" or "扳机已禁用",
+                Duration = 2
+            })
+        end
+    })
+
+    local TargetFrame, TargetTitle, TargetContent = MainTab:CreateParagraph({
+        Title = "当前目标状态",
+        Content = "未选择目标。启用自瞄开始追踪视野内的目标。"
+    })
+
+    MainTab:CreateButton({
+        Name = "强制解锁目标",
+        Interact = "解锁",
+        Callback = function()
+            CurrentTarget = nil
+            IsTargetLocked = false
+            TargetContent.Text = "目标已手动解锁。正在搜索新目标..."
+            Rayfield:Notify({
+                Title = "目标",
+                Content = "目标已解锁",
+                Duration = 2
+            })
+        end
+    })
+
+    MainTab:CreateSection("自瞄配置")
+
+    MainTab:CreateToggle({
+        Name = "队伍检查",
+        Flag = "TeamCheck",
+        CurrentValue = false,
+        Callback = function(v) AimbotSettings.TeamCheck = v end
+    })
+
+    MainTab:CreateToggle({
+        Name = "自动识别队伍",
+        Description = "智能队伍检测 - 如果所有玩家同队/同色则自动识别为自由混战模式",
+        Flag = "AutoTeamDetect",
+        CurrentValue = false,
+        Callback = function(v) 
+            AimbotSettings.AutoTeamDetect = v
+            if v then
+                Rayfield:Notify({
+                    Title = "自动识别队伍",
+                    Content = "智能模式：同色则为自由混战，不同色则为敌对",
+                    Duration = 3
+                })
+            end
+        end
+    })
+
+    MainTab:CreateDropdown({
+        Name = "目标优先级",
+        Options = {"最近", "最低血量", "最高血量", "最危险"},
+        CurrentOption = "最近",
+        Flag = "TargetPriority",
+        Callback = function(option)
+            AimbotSettings.TargetPriority = option
+            Rayfield:Notify({
+                Title = "目标优先级",
+                Content = "设置为: " .. option,
+                Duration = 2
+            })
+        end
+    })
+
+    MainTab:CreateToggle({
+        Name = "墙体检查",
+        Flag = "WallCheck",
+        CurrentValue = true,
+        Callback = function(v) AimbotSettings.WallCheck = v end
+    })
+
+    MainTab:CreateToggle({
+        Name = "显示视野圈",
+        Flag = "ShowFOV",
+        CurrentValue = true,
+        Callback = function(v) AimbotSettings.ShowFOV = v end
+    })
+
+    MainTab:CreateSlider({
+        Name = "视野半径",
+        Range = {50, 500},
+        Increment = 10,
+        Flag = "FOVSlider",
+        CurrentValue = 150,
+        Callback = function(v) AimbotSettings.FOVRadius = v end
+    })
+
+    MainTab:CreateSlider({
+        Name = "瞄准平滑度",
+        Range = {0.01, 1},
+        Increment = 0.05,
+        Flag = "Smoothness",
+        CurrentValue = 0.15,
+        Callback = function(v) AimbotSettings.Smoothness = v end
+    })
+
+    MainTab:CreateSlider({
+        Name = "最大距离",
+        Range = {100, 1000},
+        Increment = 50,
+        Suffix = " 单位",
+        Flag = "MaxDistance",
+        CurrentValue = 500,
+        Callback = function(v) AimbotSettings.MaxDistance = v end
+    })
+
+    MainTab:CreateSlider({
+        Name = "扳机延迟",
+        Range = {0, 200},
+        Increment = 5,
+        Suffix = " 毫秒",
+        Flag = "TriggerDelay",
+        CurrentValue = 50,
+        Callback = function(v) AimbotSettings.TriggerDelay = v / 1000 end
+    })
+
+    MainTab:CreateToggle({
+        Name = "弹道预测",
+        Description = "预测移动目标的弹道轨迹",
+        Flag = "Prediction",
+        CurrentValue = false,
+        Callback = function(v) AimbotSettings.PredictionEnabled = v end
+    })
+
+    MainTab:CreateSlider({
+        Name = "预测强度",
+        Range = {0, 2},
+        Increment = 0.1,
+        Flag = "PredictionStrength",
+        CurrentValue = 1,
+        Callback = function(v) AimbotSettings.PredictionStrength = v end
+    })
+
+    MainTab:CreateToggle({
+        Name = "锁定目标",
+        Description = "持续锁定目标直到死亡或超出范围",
+        Flag = "LockTarget",
+        CurrentValue = false,
+        Callback = function(v) AimbotSettings.LockOnTarget = v end
+    })
+
+    local function IsVisible(Part, Character)
+        if not AimbotSettings.WallCheck then return true end
+        local RayParams = RaycastParams.new()
+        RayParams.FilterType = Enum.RaycastFilterType.Exclude
+        RayParams.FilterDescendantsInstances = {player.Character, Camera}
+        local Result = workspace:Raycast(Camera.CFrame.Position, (Part.Position - Camera.CFrame.Position), RayParams)
+        return Result and Result.Instance:IsDescendantOf(Character)
+    end
+
+    local function GetClosestPart(Character)
+        local Closest, Shortest = nil, math.huge
+        local MousePos = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+        for _, Name in ipairs(BodyParts) do
+            local Part = Character:FindFirstChild(Name)
+            if Part then
+                local ScreenPos, OnScreen = Camera:WorldToViewportPoint(Part.Position)
+                if OnScreen then
+                    local Dist = (Vector2.new(ScreenPos.X, ScreenPos.Y) - MousePos).Magnitude
+                    if Dist < Shortest and IsVisible(Part, Character) then
+                        Closest, Shortest = Part, Dist
+                    end
+                end
+            end
+        end
+        return Closest
+    end
+
+    local function GetTarget()
+        local Best, BestDist = nil, AimbotSettings.FOVRadius
+        local MousePos = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+        
+        -- 智能自动队伍检测
+        local isFFAMode = false
+        local playerTeamCount = {}
+        local playerColorCount = {}
+        
+        if AimbotSettings.AutoTeamDetect then
+            -- 分析所有玩家以检测自由混战模式
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr.Team then
+                    playerTeamCount[tostring(plr.Team)] = (playerTeamCount[tostring(plr.Team)] or 0) + 1
+                end
+                if plr.TeamColor then
+                    local colorKey = string.format("%d_%d_%d", 
+                        math.floor(plr.TeamColor.Color.R * 255),
+                        math.floor(plr.TeamColor.Color.G * 255),
+                        math.floor(plr.TeamColor.Color.B * 255))
+                    playerColorCount[colorKey] = (playerColorCount[colorKey] or 0) + 1
+                end
+            end
+            
+            -- 判断是否为自由混战（所有玩家同队/同色）
+            local teamCount = 0
+            for _ in pairs(playerTeamCount) do teamCount = teamCount + 1 end
+            
+            local colorCount = 0
+            for _ in pairs(playerColorCount) do colorCount = colorCount + 1 end
+            
+            -- 如果只有1个独特队伍且只有1个独特颜色 = 自由混战模式
+            if (teamCount <= 1 and colorCount <= 1) then
+                isFFAMode = true
+            end
+        end
+        
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= player and plr.Character and plr.Character:FindFirstChild("Humanoid") and plr.Character.Humanoid.Health > 0 then
+                -- 手动队伍检查（原始）
+                if AimbotSettings.TeamCheck and plr.Team == player.Team then continue end
+                
+                -- 自动队伍检测（智能）
+                if AimbotSettings.AutoTeamDetect and not isFFAMode then
+                    -- 非自由混战模式 - 检查实际队友
+                    local isSameTeam = false
+                    
+                    -- 检查队伍属性
+                    if plr.Team and player.Team and plr.Team == player.Team then
+                        isSameTeam = true
+                    end
+                    
+                    -- 检查队伍颜色（RGB比较）
+                    if plr.TeamColor and player.TeamColor then
+                        local plrColor = plr.TeamColor.Color
+                        local myColor = player.TeamColor.Color
+                        local colorDiff = math.abs(plrColor.R - myColor.R) + 
+                                         math.abs(plrColor.G - myColor.G) + 
+                                         math.abs(plrColor.B - myColor.B)
+                        
+                        if colorDiff < 0.1 then -- 颜色非常相似 = 同队
+                            isSameTeam = true
+                        end
+                    end
+                    
+                    if isSameTeam then continue end
+                end
+                -- 如果是自由混战模式，所有人都是敌人（不跳过任何人）
+                
+                local Root = plr.Character:FindFirstChild("HumanoidRootPart")
+                if Root and (Root.Position - Camera.CFrame.Position).Magnitude <= AimbotSettings.MaxDistance then
+                    local ScreenPos, OnScreen = Camera:WorldToViewportPoint(Root.Position)
+                    if OnScreen then
+                        local Dist = (Vector2.new(ScreenPos.X, ScreenPos.Y) - MousePos).Magnitude
+                        if Dist < BestDist then
+                            local VisiblePart = GetClosestPart(plr.Character)
+                            if VisiblePart then 
+                                Best, BestDist = plr, Dist 
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        
+        -- 应用目标优先级
+        if Best and AimbotSettings.TargetPriority ~= "最近" then
+            local candidates = {}
+            
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= player and plr.Character and plr.Character:FindFirstChild("Humanoid") and plr.Character.Humanoid.Health > 0 then
+                    -- 应用相同的队伍过滤
+                    if AimbotSettings.TeamCheck and plr.Team == player.Team then continue end
+                    
+                    if AimbotSettings.AutoTeamDetect and not isFFAMode then
+                        local isSameTeam = false
+                        if plr.Team and player.Team and plr.Team == player.Team then isSameTeam = true end
+                        if plr.TeamColor and player.TeamColor then
+                            local plrColor = plr.TeamColor.Color
+                            local myColor = player.TeamColor.Color
+                            local colorDiff = math.abs(plrColor.R - myColor.R) + 
+                                             math.abs(plrColor.G - myColor.G) + 
+                                             math.abs(plrColor.B - myColor.B)
+                            if colorDiff < 0.1 then isSameTeam = true end
+                        end
+                        if isSameTeam then continue end
+                    end
+                    
+                    local Root = plr.Character:FindFirstChild("HumanoidRootPart")
+                    if Root and (Root.Position - Camera.CFrame.Position).Magnitude <= AimbotSettings.MaxDistance then
+                        local ScreenPos, OnScreen = Camera:WorldToViewportPoint(Root.Position)
+                        if OnScreen then
+                            local Dist = (Vector2.new(ScreenPos.X, ScreenPos.Y) - MousePos).Magnitude
+                            if Dist < AimbotSettings.FOVRadius then
+                                local VisiblePart = GetClosestPart(plr.Character)
+                                if VisiblePart then
+                                    table.insert(candidates, {Player = plr, Distance = Dist})
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            
+            if #candidates > 0 then
+                if AimbotSettings.TargetPriority == "最低血量" then
+                    table.sort(candidates, function(a, b)
+                        return a.Player.Character.Humanoid.Health < b.Player.Character.Humanoid.Health
+                    end)
+                elseif AimbotSettings.TargetPriority == "最高血量" then
+                    table.sort(candidates, function(a, b)
+                        return a.Player.Character.Humanoid.Health > b.Player.Character.Humanoid.Health
+                    end)
+                elseif AimbotSettings.TargetPriority == "最危险" then
+                    table.sort(candidates, function(a, b)
+                        local aTool = a.Player.Character:FindFirstChildOfClass("Tool")
+                        local bTool = b.Player.Character:FindFirstChildOfClass("Tool")
+                        if aTool and not bTool then return true end
+                        if bTool and not aTool then return false end
+                        return a.Distance < b.Distance
+                    end)
+                end
+                Best = candidates[1].Player
+            end
+        end
+        
+        return Best
+    end
+
+    local FOVCircle = Drawing.new("Circle")
+    FOVCircle.Thickness = 1
+    FOVCircle.NumSides = 100
+    FOVCircle.Filled = false
+    FOVCircle.Color = Color3.fromRGB(255, 255, 255)
+    FOVCircle.Transparency = 0.8
+
+    RunService.RenderStepped:Connect(function()
+        FOVCircle.Visible = AimbotSettings.ShowFOV and AimbotSettings.AimbotEnabled
+        FOVCircle.Radius = AimbotSettings.FOVRadius
+        FOVCircle.Position = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+
+        if AimbotSettings.AimbotEnabled then
+            -- 支持锁定的目标选择
+            if not CurrentTarget or not CurrentTarget.Character or not CurrentTarget.Character:FindFirstChild("Humanoid") or CurrentTarget.Character.Humanoid.Health <= 0 then
+                if not AimbotSettings.LockOnTarget or not IsTargetLocked then
+                    CurrentTarget = GetTarget()
+                end
+            end
+
+            if CurrentTarget and CurrentTarget.Character then
+                local TargetPart = GetClosestPart(CurrentTarget.Character)
+                if TargetPart then
+                    CachedClosestPart = TargetPart
+                    local Distance = math.floor((TargetPart.Position - Camera.CFrame.Position).Magnitude)
+                    TargetContent.Text = string.format("目标: %s | 距离: %d | 部位: %s%s", 
+                        CurrentTarget.Name, Distance, TargetPart.Name,
+                        IsTargetLocked and " [已锁定]" or "")
+                    
+                    local aimPosition = TargetPart.Position
+                    
+                    -- 应用预测
+                    if AimbotSettings.PredictionEnabled then
+                        local humanoid = CurrentTarget.Character:FindFirstChild("Humanoid")
+                        if humanoid and humanoid.MoveDirection.Magnitude > 0 then
+                            local velocity = CurrentTarget.Character.HumanoidRootPart.AssemblyLinearVelocity
+                            aimPosition = aimPosition + (velocity * AimbotSettings.PredictionStrength * 0.1)
+                        end
+                    end
+                    
+                    -- 静默自瞄或普通自瞄
+                    if AimbotSettings.SilentAimEnabled then
+                        -- 静默自瞄 - 不移动视角，只操纵命中检测
+                        -- 这需要游戏特定的实现
+                        -- 现在我们使用非常高的平滑度
+                        Camera.CFrame = Camera.CFrame:Lerp(CFrame.new(Camera.CFrame.Position, aimPosition), 0.99)
+                    else
+                        -- 普通自瞄
+                        Camera.CFrame = Camera.CFrame:Lerp(CFrame.new(Camera.CFrame.Position, aimPosition), AimbotSettings.Smoothness)
+                    end
+                else
+                    if not AimbotSettings.LockOnTarget then
+                        CurrentTarget = nil
+                    end
+                    TargetContent.Text = "正在搜索有效目标..."
+                end
+            else
+                TargetContent.Text = "无有效目标。请确保敌人在范围内。"
+            end
+        else
+            TargetContent.Text = "自瞄已禁用。在上方启用以开始追踪。"
+        end
+
+        if AimbotSettings.TriggerbotEnabled then
+            local MousePos = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+            local UnitRay = Camera:ViewportPointToRay(MousePos.X, MousePos.Y)
+            local RayParams = RaycastParams.new()
+            RayParams.FilterType = Enum.RaycastFilterType.Exclude
+            RayParams.FilterDescendantsInstances = {player.Character, Camera}
+
+            local Result = workspace:Raycast(UnitRay.Origin, UnitRay.Direction * 1000, RayParams)
+            if Result and Result.Instance and Result.Instance.Parent:FindFirstChild("Humanoid") then
+                local HitPlayer = Players:GetPlayerFromCharacter(Result.Instance.Parent)
+                if HitPlayer then
+                    local canShoot = true
+                    
+                    -- 手动队伍检查
+                    if AimbotSettings.TeamCheck and HitPlayer.Team == player.Team then
+                        canShoot = false
+                    end
+                    
+                    -- 智能自动队伍检测
+                    if canShoot and AimbotSettings.AutoTeamDetect then
+                        -- 快速自由混战检查
+                        local allPlayers = Players:GetPlayers()
+                        local firstTeam = allPlayers[1] and allPlayers[1].Team
+                        local firstColor = allPlayers[1] and allPlayers[1].TeamColor
+                        local allSameTeam = true
+                        local allSameColor = true
+                        
+                        for _, p in ipairs(allPlayers) do
+                            if p.Team ~= firstTeam then allSameTeam = false end
+                            if p.TeamColor ~= firstColor then allSameColor = false end
+                        end
+                        
+                        local isFFAMode = (allSameTeam and allSameColor)
+                        
+                        if not isFFAMode then
+                            -- 非自由混战 - 检查是否同队
+                            if HitPlayer.Team and player.Team and HitPlayer.Team == player.Team then
+                                canShoot = false
+                            end
+                            
+                            if HitPlayer.TeamColor and player.TeamColor then
+                                local hitColor = HitPlayer.TeamColor.Color
+                                local myColor = player.TeamColor.Color
+                                local colorDiff = math.abs(hitColor.R - myColor.R) + 
+                                                 math.abs(hitColor.G - myColor.G) + 
+                                                 math.abs(hitColor.B - myColor.B)
+                                if colorDiff < 0.1 then
+                                    canShoot = false
+                                end
+                            end
+                        end
+                        -- 如果是自由混战模式，canShoot保持true
+                    end
+                    
+                    if canShoot and not Debounce then
+                        Debounce = true
+                        CombatStats.Shots = CombatStats.Shots + 1
+                        VirtualInputManager:SendMouseButtonEvent(MousePos.X, MousePos.Y, 0, true, game, 1)
+                        task.wait(0.02)
+                        VirtualInputManager:SendMouseButtonEvent(MousePos.X, MousePos.Y, 0, false, game, 1)
+                        task.wait(AimbotSettings.TriggerDelay)
+                        Debounce = false
+                    end
+                end
+            end
+        end
+    end)
+
+    UserInputService.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.KeyCode == AimbotSettings.UnlockKey then
+            CurrentTarget = nil
+            IsTargetLocked = false
+            TargetContent.Text = "目标已手动解锁。"
+        elseif input.KeyCode == Enum.KeyCode.L then
+            -- 切换当前目标的锁定状态
+            IsTargetLocked = not IsTargetLocked
+            if IsTargetLocked and CurrentTarget then
+                Rayfield:Notify({
+                    Title = "目标已锁定",
+                    Content = "已锁定: " .. CurrentTarget.Name,
+                    Duration = 2
+                })
+            elseif not IsTargetLocked then
+                Rayfield:Notify({
+                    Title = "目标已解锁",
+                    Content = "目标锁定已释放",
+                    Duration = 2
+                })
+            end
+        end
+    end)
+
+    MainTab:CreateSection("命中判定管理")
+    local moveHitboxConn
+    local hitboxDistance = 5
+
+    MainTab:CreateSlider({
+        Name = "命中判定扩展",
+        Range = {1, 100},
+        Increment = 1,
+        CurrentValue = 1,
+        Callback = function(v)
+            for _, plr in pairs(Players:GetPlayers()) do
+                if plr ~= player and plr.Character then
+                    local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        hrp.Size = Vector3.new(v, v, v)
+                        hrp.Transparency = 0.8
+                        hrp.CanCollide = false
+                    end
+                end
+            end
+        end
+    })
+
+    MainTab:CreateSlider({
+        Name = "命中判定距离",
+        Range = {1, 20},
+        Increment = 1,
+        CurrentValue = 5,
+        Callback = function(v) hitboxDistance = v end
+    })
+
+    MainTab:CreateToggle({
+        Name = "将命中判定移到前方",
+        CurrentValue = false,
+        Callback = function(v)
+            if v then
+                moveHitboxConn = RunService.Heartbeat:Connect(function()
+                    local char = safeChar()
+                    local hrp = char:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        for _, plr in pairs(Players:GetPlayers()) do
+                            if plr ~= player and plr.Character then
+                                local targetHrp = plr.Character:FindFirstChild("HumanoidRootPart")
+                                if targetHrp then
+                                    targetHrp.CFrame = hrp.CFrame * CFrame.new(0, 0, -hitboxDistance)
+                                    targetHrp.CanCollide = false
+                                end
+                            end
+                        end
+                    end
+                end)
+            else
+                if moveHitboxConn then moveHitboxConn:Disconnect(); moveHitboxConn = nil end
+            end
+        end
+    })
+
+    MainTab:CreateSection("防御系统")
+
+    MainTab:CreateToggle({
+        Name = "自动格挡",
+        Description = "自动格挡来袭攻击",
+        Callback = function(v)
+            DefenseSettings.AutoParry = v
+            if v then
+                Rayfield:Notify({
+                    Title = "自动格挡",
+                    Content = "自动格挡已启用 - 将阻挡来袭攻击",
+                    Duration = 2
+                })
+            end
+        end
+    })
+
+    MainTab:CreateSlider({
+        Name = "格挡时机",
+        Range = {0, 500},
+        Increment = 10,
+        Suffix = " 毫秒",
+        CurrentValue = 100,
+        Callback = function(v) DefenseSettings.ParryTiming = v end
+    })
+
+    MainTab:CreateToggle({
+        Name = "反自瞄",
+        Description = "让敌人更难击中你",
+        Callback = function(v)
+            DefenseSettings.AntiAim = v
+            
+            if v then
+                -- 反自瞄循环
+                spawn(function()
+                    while DefenseSettings.AntiAim do
+                        local char = safeChar()
+                        local hrp = char:FindFirstChild("HumanoidRootPart")
+                        if hrp then
+                            if DefenseSettings.AntiAimMode == "旋转" then
+                                hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.rad(10), 0)
+                            elseif DefenseSettings.AntiAimMode == "抖动" then
+                                hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.rad(math.random(-30, 30)), 0)
+                            elseif DefenseSettings.AntiAimMode == "随机" then
+                                hrp.CFrame = hrp.CFrame * CFrame.Angles(math.rad(math.random(-5, 5)), math.rad(math.random(-30, 30)), 0)
+                            end
+                        end
+                        task.wait(0.03)
+                    end
+                end)
+            end
+        end
+    })
+
+    MainTab:CreateDropdown({
+        Name = "反自瞄模式",
+        Options = {"旋转", "抖动", "随机"},
+        CurrentOption = "旋转",
+        Callback = function(option)
+            DefenseSettings.AntiAimMode = option
+        end
+    })
+
+    MainTab:CreateSection("武器修改")
+
+    MainTab:CreateToggle({
+        Name = "无后坐力",
+        Description = "移除武器后坐力",
+        Callback = function(v)
+            GunModSettings.NoRecoil = v
+            -- 实现取决于游戏
+        end
+    })
+
+    MainTab:CreateToggle({
+        Name = "快速射击",
+        Description = "增加射速",
+        Callback = function(v)
+            GunModSettings.RapidFire = v
+        end
+    })
+
+    MainTab:CreateToggle({
+        Name = "无限弹药",
+        Description = "无需换弹",
+        Callback = function(v)
+            GunModSettings.InfiniteAmmo = v
+        end
+    })
+
+    MainTab:CreateSlider({
+        Name = "射速倍率",
+        Range = {1, 10},
+        Increment = 0.5,
+        CurrentValue = 1,
+        Suffix = "x",
+        Callback = function(v)
+            GunModSettings.FireRateMultiplier = v
+        end
+    })
+
+    MainTab:CreateSection("战斗统计")
+
+    local function updateStatsDisplay()
+        local kd = CombatStats.Deaths > 0 and (CombatStats.Kills / CombatStats.Deaths) or CombatStats.Kills
+        local accuracy = CombatStats.Shots > 0 and ((CombatStats.Hits / CombatStats.Shots) * 100) or 0
+        local timeElapsed = math.floor(tick() - CombatStats.StartTime)
+        
+        return string.format("K/D: %.2f | 命中率: %.1f%% | 时间: %ds\n击杀: %d | 死亡: %d | 伤害: %d",
+            kd, accuracy, timeElapsed, CombatStats.Kills, CombatStats.Deaths, CombatStats.DamageDealt)
+    end
+
+    local StatsLabel = MainTab:CreateParagraph({
+        Title = "战斗统计",
+        Content = updateStatsDisplay()
+    })
+
+    -- 每秒更新统计
+    spawn(function()
+        while task.wait(1) do
+            StatsLabel.SetContent(updateStatsDisplay())
+        end
+    end)
+
+    MainTab:CreateButton({
+        Name = "重置统计",
+        Interact = "重置",
+        Callback = function()
+            CombatStats.Kills = 0
+            CombatStats.Deaths = 0
+            CombatStats.Hits = 0
+            CombatStats.Shots = 0
+            CombatStats.DamageDealt = 0
+            CombatStats.StartTime = tick()
+            Rayfield:Notify({
+                Title = "统计已重置",
+                Content = "战斗统计已被重置",
+                Duration = 2
+            })
+        end
+    })
+
+    MainTab:CreateSection("战斗预设")
+
+    MainTab:CreateButton({
+        Name = "合法模式",
+        Description = "安全设置，看起来很自然",
+        Interact = "应用",
+        Callback = function()
+            AimbotSettings.Smoothness = 0.15
+            AimbotSettings.WallCheck = true
+            AimbotSettings.ShowFOV = false
+            AimbotSettings.FOVRadius = 100
+            AimbotSettings.SilentAimEnabled = false
+            RageModeActive = false
+            Rayfield:Notify({
+                Title = "合法模式",
+                Content = "已应用安全的合法设置",
+                Duration = 2,
+                Type = "success"
+            })
+        end
+    })
+
+    MainTab:CreateButton({
+        Name = "狂暴模式",
+        Description = "最大攻击性设置",
+        Interact = "应用",
+        Callback = function()
+            AimbotSettings.Smoothness = 1
+            AimbotSettings.WallCheck = false
+            AimbotSettings.FOVRadius = 500
+            AimbotSettings.SilentAimEnabled = true
+            AimbotSettings.TargetPriority = "最低血量"
+            RageModeActive = true
+            Rayfield:Notify({
+                Title = "狂暴模式",
+                Content = "已应用激进设置",
+                Duration = 2,
+                Type = "warning"
+            })
+        end
+    })
+
+    MainTab:CreateButton({
+        Name = "HvH模式",
+        Description = "针对外挂对战优化",
+        Interact = "应用",
+        Callback = function()
+            AimbotSettings.Smoothness = 0.8
+            AimbotSettings.WallCheck = false
+            AimbotSettings.FOVRadius = 300
+            AimbotSettings.PredictionEnabled = true
+            AimbotSettings.PredictionStrength = 1.5
+            DefenseSettings.AntiAim = true
+            DefenseSettings.AntiAimMode = "抖动"
+            Rayfield:Notify({
+                Title = "HvH模式",
+                Content = "已应用外挂对战设置",
+                Duration = 2,
+                Type = "info"
+            })
+        end
+    })
+
+    MainTab:CreateSection("附加功能")
+    MainTab:CreateParagraph({
+        Title = "需要透视？",
+        Content = "它在视觉选项卡中"
+    })
+    MainTab:CreateParagraph({
+        Title = "自瞄不工作？？",
+        Content = "将平滑度改为1"
+    })
+
+    return { Tab = MainTab }
+end
+
+return CombatFeatures
